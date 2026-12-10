@@ -221,7 +221,8 @@ def get_db() -> Generator[Session, None, None]:
     db = SessionLocal()
     try:
         yield db
-        db.commit()
+        if db.in_transaction():
+            db.commit()
     except Exception:
         db.rollback()
         raise
