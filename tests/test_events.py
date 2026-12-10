@@ -352,3 +352,239 @@ def test_business_id_is_not_hard_coded(client, session_factory):
     assert load_event(session_factory, first.json()["event"]["id"]).business_id == "biz_shop_one"
     assert load_event(session_factory, second.json()["event"]["id"]).business_id == "biz_shop_two"
     assert load_event(session_factory, second.json()["event"]["id"]).language == "am"
+
+
+def _instrumented_session_factory(session_factory, *, fail_on: str | None = None):
+    stats = {"commits": 0, "rollbacks": 0, "closed": 0}
+    sessions = []
+
+    def make_session():
+        session = session_factory()
+        sessions.append(session)
+        original_commit = session.commit
+        original_flush = session.flush
+        original_rollback = session.rollback
+        original_close = session.close
+
+        def tracked_commit():
+            stats["commits"] += 1
+            if fail_on == "commit":
+                raise RuntimeError("simulated DB commit failure")
+            return original_commit()
+
+        def tracked_flush(*args, **kwargs):
+            if fail_on == "flush":
+                raise RuntimeError("simulated DB flush failure")
+            return original_flush(*args, **kwargs)
+
+        def tracked_rollback():
+            stats["rollbacks"] += 1
+            return original_rollback()
+
+        def tracked_close():
+            stats["closed"] += 1
+            return original_close()
+
+        session.commit = tracked_commit
+        session.flush = tracked_flush
+        session.rollback = tracked_rollback
+        session.close = tracked_close
+        return session
+
+    return make_session, stats, sessions
+
+
+def test_commit_failure_returns_500_without_success_body(session_factory, monkeypatch):
+    import app.db as db_module
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    failing_factory, stats, _sessions = _instrumented_session_factory(
+        session_factory, fail_on="commit"
+    )
+    monkeypatch.setattr(db_module, "SessionLocal", failing_factory)
+    monkeypatch.setattr(app, "dependency_overrides", {})
+
+    with TestClient(app, raise_server_exceptions=False) as test_client:
+        response = post_event(test_client, SALE)
+
+    assert response.status_code == 500
+    body = response.json()
+    assert body.get("success") is False
+    assert "event" not in body
+    assert body["error"]["code"] == "PERSISTENCE_ERROR"
+    assert "simulated DB commit failure" not in response.text
+    assert stats["commits"] == 1
+    assert stats["rollbacks"] >= 1
+    assert stats["closed"] == 1
+    assert event_count(session_factory) == 0
+
+
+def test_flush_failure_returns_500_and_closes_session(session_factory, monkeypatch):
+    import app.db as db_module
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    failing_factory, stats, _sessions = _instrumented_session_factory(
+        session_factory, fail_on="flush"
+    )
+    monkeypatch.setattr(db_module, "SessionLocal", failing_factory)
+    monkeypatch.setattr(app, "dependency_overrides", {})
+
+    with TestClient(app, raise_server_exceptions=False) as test_client:
+        response = post_event(test_client, SALE)
+
+    assert response.status_code == 500
+    body = response.json()
+    assert body.get("success") is False
+    assert "event" not in body
+    assert body["error"]["code"] == "PERSISTENCE_ERROR"
+    assert "simulated DB flush failure" not in response.text
+    assert stats["commits"] == 0
+    assert stats["rollbacks"] >= 1
+    assert stats["closed"] == 1
+    assert event_count(session_factory) == 0
+
+
+def test_successful_event_commits_once_and_closes_session(session_factory, monkeypatch):
+    import app.db as db_module
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    tracked_factory, stats, _sessions = _instrumented_session_factory(session_factory)
+    monkeypatch.setattr(db_module, "SessionLocal", tracked_factory)
+    monkeypatch.setattr(app, "dependency_overrides", {})
+
+    with TestClient(app) as test_client:
+        response = post_event(test_client, SALE)
+
+    assert response.status_code == 201
+    assert stats["commits"] == 1
+    assert stats["rollbacks"] == 0
+    assert stats["closed"] == 1
+    assert event_count(session_factory) == 1
+    assert load_event(session_factory, response.json()["event"]["id"]) is not None
+
+
+def test_idempotency_key_replays_original_event_without_duplicating(client, session_factory):
+    headers = {**auth_headers("business_123"), "Idempotency-Key": "sale-req-1"}
+    first = post_event(client, SALE, headers=headers)
+    second = post_event(client, SALE, headers=headers)
+
+    assert first.status_code == 201
+    assert second.status_code == 201
+    assert second.json() == first.json()
+    assert first.json()["event"]["id"].startswith("event_")
+    assert event_count(session_factory) == 1
+
+
+def test_idempotency_key_conflict_on_different_payload_returns_409(client, session_factory):
+    headers = {**auth_headers("business_123"), "Idempotency-Key": "sale-req-conflict"}
+    first = post_event(client, SALE, headers=headers)
+    assert first.status_code == 201
+
+    modified_sale = {
+        **SALE,
+        "data": {**SALE["data"], "amount": 1200},
+    }
+    second = post_event(client, modified_sale, headers=headers)
+    assert second.status_code == 409
+    body = second.json()
+    assert body["success"] is False
+    assert body["error"]["code"] == "IDEMPOTENCY_CONFLICT"
+    assert event_count(session_factory) == 1
+    assert load_event(session_factory, first.json()["event"]["id"]).data["amount"] == 900
+
+
+def test_idempotency_key_is_scoped_per_business(client, session_factory):
+    first = post_event(
+        client,
+        {**SALE, "business_id": "shop_alpha"},
+        headers={**auth_headers("shop_alpha"), "Idempotency-Key": "shared-key-1"},
+    )
+    second = post_event(
+        client,
+        {**SALE, "business_id": "shop_beta"},
+        headers={**auth_headers("shop_beta"), "Idempotency-Key": "shared-key-1"},
+    )
+
+    assert first.status_code == 201
+    assert second.status_code == 201
+    assert first.json()["event"]["id"] != second.json()["event"]["id"]
+    assert event_count(session_factory) == 2
+
+
+def test_blank_idempotency_key_is_rejected(client, session_factory):
+    headers = {**auth_headers("business_123"), "Idempotency-Key": "   "}
+    response = post_event(client, SALE, headers=headers)
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "VALIDATION_ERROR"
+    assert event_count(session_factory) == 0
+
+
+def test_idempotency_key_recovers_from_concurrent_integrity_error(session_factory, monkeypatch):
+    import app.db as db_module
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    headers = {**auth_headers("business_123"), "Idempotency-Key": "race-key-1"}
+
+    # Seed the winning event first.
+    monkeypatch.setattr(db_module, "SessionLocal", session_factory)
+    monkeypatch.setattr(app, "dependency_overrides", {})
+    with TestClient(app) as test_client:
+        first = post_event(test_client, SALE, headers=headers)
+    assert first.status_code == 201
+
+    # Simulate a concurrent request whose pre-check db.get misses the row,
+    # causing an IntegrityError on insert/flush that must recover via rollback + re-read.
+    miss_once = {"done": False}
+
+    def racing_session_factory():
+        session = session_factory()
+        original_get = session.get
+
+        def get_with_initial_miss(entity, ident, *args, **kwargs):
+            if not miss_once["done"]:
+                miss_once["done"] = True
+                return None
+            return original_get(entity, ident, *args, **kwargs)
+
+        session.get = get_with_initial_miss
+        return session
+
+    monkeypatch.setattr(db_module, "SessionLocal", racing_session_factory)
+    with TestClient(app) as test_client:
+        second = post_event(test_client, SALE, headers=headers)
+
+    assert second.status_code == 201
+    assert second.json() == first.json()
+    assert event_count(session_factory) == 1
+
+
+def test_idempotency_key_allows_retry_after_commit_failure(session_factory, monkeypatch):
+    import app.db as db_module
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    headers = {**auth_headers("business_123"), "Idempotency-Key": "retry-after-fail"}
+    failing_factory, _stats, _sessions = _instrumented_session_factory(
+        session_factory, fail_on="commit"
+    )
+    monkeypatch.setattr(db_module, "SessionLocal", failing_factory)
+    monkeypatch.setattr(app, "dependency_overrides", {})
+
+    with TestClient(app, raise_server_exceptions=False) as test_client:
+        failed = post_event(test_client, SALE, headers=headers)
+
+    assert failed.status_code == 500
+    assert failed.json()["error"]["code"] == "PERSISTENCE_ERROR"
+    assert event_count(session_factory) == 0
+
+    monkeypatch.setattr(db_module, "SessionLocal", session_factory)
+    with TestClient(app) as test_client:
+        retried = post_event(test_client, SALE, headers=headers)
+
+    assert retried.status_code == 201
+    assert event_count(session_factory) == 1

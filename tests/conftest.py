@@ -94,7 +94,8 @@ def client(session_factory):
         db = session_factory()
         try:
             yield db
-            db.commit()
+            if db.in_transaction():
+                db.commit()
         except Exception:
             db.rollback()
             raise
